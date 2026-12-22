@@ -11,11 +11,15 @@ pg.Pool.prototype.query=async function(sql,params=[]){
   }
   if(/connection_user_id/.test(sql))console.log('CHAT_LIST '+JSON.stringify({sql,params}));
   if(/m\.media is not null/.test(sql))console.log('GET_MEDIA '+JSON.stringify({sql,params}));
+  if(/insert into restored_media_events/.test(sql))return{rows:[{}],rowCount:1};
   return{rows:[],rowCount:0};
 };
-globalThis.fetch=async url=>{
+globalThis.fetch=async(url,init)=>{
   console.log('TELEGRAM '+String(url).split('/').pop());
   if(process.env.STUB_TELEGRAM==='down')throw new TypeError('fetch failed',{cause:{code:'UND_ERR_CONNECT_TIMEOUT'}});
+  let body={};try{body=JSON.parse(init?.body)}catch{}
+  if(body.chat_id)console.log('SENT '+JSON.stringify(body));
+  if(process.env.STUB_NOT_STARTED&&String(body.chat_id)===process.env.STUB_NOT_STARTED)return new Response(JSON.stringify({ok:false,error_code:403,description:"Forbidden: bot can't initiate conversation with a user"}),{status:403});
   return new Response(JSON.stringify({ok:true,result:{file_path:'stub'}}));
 };
 if(process.env.STUB_POOL_ERROR){

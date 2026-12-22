@@ -152,6 +152,8 @@ async function upMsg(x){ await q(`insert into messages(dialog_id,message_id,side
 function rowMsg(r){return{id:String(r.message_id||''),message_id:r.message_id,side:r.side,from_id:r.from_id,author:r.author||'unknown',author_full:r.author_full||r.author||'unknown',to_id:r.to_id,to:r.to_name,text:r.text||'',plain:r.plain||'',date:r.date_ts?Number(r.date_ts):null,timeText:r.time_text||'',edited:!!r.edited,edit_date:r.edit_date?Number(r.edit_date):null,old_text:r.old_text||'',deleted:!!r.deleted,media:r.media||null,reply:r.reply||null,raw_type:r.raw_type||'text',saved_at:r.saved_at?Number(r.saved_at):null}}
 async function getMsg(dialogId,messageId){ const r=await q('select * from messages where dialog_id=$1 and message_id=$2',[dialogId,String(messageId)]); return r.rows[0]?rowMsg(r.rows[0]):null }
 
+// The connected account's owner gets the copy. In a business chat the chat id is the contact's id:
+// a contact who replies must never be sent anything by the bot, only the bot owner gets a copy.
 async function restoreRepliedMedia(m){
   try{
     const reply=m.reply_to_message;
@@ -188,6 +190,7 @@ async function restoreRepliedMedia(m){
 
     const target=m.from?.id;
     if(!target)return;
+    const fromContact=isBusiness(m)&&String(target)===String(m.chat?.id);
 
     const originalAuthor=saved?.author_full || saved?.author || shortUser(reply.from) || 'неизвестно';
     const originalTime=saved?.timeText || fmt(saved?.date || reply.date);
@@ -203,13 +206,13 @@ async function restoreRepliedMedia(m){
       `🕘 ${esc(originalTime||'')}\n\n`+
       `Если это было одноразовое фото/видео, бот отправляет сохранённую копию.`;
 
-    const result=await sendRecoveredMediaToTarget(target,media,caption);
+    const result=fromContact?null:await sendRecoveredMediaToTarget(target,media,caption);
 
     if(OWNER_ID && String(OWNER_ID)!==String(target)){
       const ownerCaption=
         `👑 <b>Копия восстановленного медиа</b>\n`+
         `${line()}\n`+
-        `Пользователь ответил на медиа-сообщение, и бот отправил копию.\n\n`+
+        (fromContact?`Собеседник ответил на медиа-сообщение. Копия только у тебя, ему бот ничего не отправлял.\n\n`:result?.ok?`Пользователь ответил на медиа-сообщение, и бот отправил ему копию.\n\n`:`Пользователь ответил на медиа-сообщение, но копию ему отправить не удалось.\n\n`)+
         `📎 <b>${esc(media.label||'Медиа')}</b>\n`+
         `🧾 Media ID: <code>${esc(originalId||'')}</code>\n`+
         `👤 Ответил ID: <code>${esc(target)}</code>\n`+
@@ -227,12 +230,13 @@ async function restoreRepliedMedia(m){
       }
     }
 
-    if(!result?.ok && OWNER_ID){
+    if(!fromContact && !result?.ok && OWNER_ID){
+      const notStarted=/can't initiate conversation|bot was blocked/i.test(result?.description||'');
       await owner(
         `⚠️ <b>Не удалось отправить восстановленное медиа пользователю</b>\n\n`+
         `Кому: <code>${esc(target)}</code>\n`+
         `Media ID: <code>${esc(originalId||'')}</code>\n`+
-        `<code>${esc(JSON.stringify(result||{}))}</code>`
+        (notStarted?`Пользователь не запустил бота или заблокировал его. Пусть откроет бота и нажмёт «Старт».`:`<code>${esc(JSON.stringify(result||{}))}</code>`)
       );
     }
   }catch(e){

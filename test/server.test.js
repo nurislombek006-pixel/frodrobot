@@ -108,3 +108,24 @@ test('the chat list is complete and can be refreshed by id',async t=>{
   assert.doesNotMatch(list[0].sql,/limit \d+$/);
   assert.deepEqual(list[1].params,[['a']]);
 });
+
+const mediaReply=from=>({business_message:{business_connection_id:'A',message_id:9,from:{id:from},chat:{id:500,type:'private'},text:'ok',reply_to_message:{message_id:8,from:{id:10},chat:{id:500,type:'private'},date:1,photo:[{file_id:'P',width:9,height:9}]}}});
+const sent=s=>s.output().split('\n').filter(x=>x.startsWith('SENT ')).map(x=>JSON.parse(x.slice(5)));
+
+test('a contact who replies to media is never sent a copy',async t=>{
+  const s=await start(t);
+  await s.hook(mediaReply(500));await pause(200);
+  const photos=sent(s).filter(x=>x.photo);
+  assert.deepEqual(photos.map(x=>String(x.chat_id)),['1']);
+  assert.ok(!sent(s).some(x=>String(x.chat_id)==='500'));
+  assert.ok(!sent(s).some(x=>/Не удалось отправить/.test(x.text||'')));
+});
+
+test('the account owner still gets the copy, and a bot that was not started is explained',async t=>{
+  const s=await start(t,{STUB_NOT_STARTED:'20'});
+  await s.hook(mediaReply(10));await s.hook(mediaReply(20));await pause(300);
+  assert.deepEqual([...new Set(sent(s).filter(x=>x.photo).map(x=>String(x.chat_id)))].sort(),['1','10','20']);
+  const warning=sent(s).find(x=>/Не удалось отправить восстановленное/.test(x.text||''));
+  assert.match(warning.text,/нажмёт «Старт»/);
+  assert.doesNotMatch(warning.text,/error_code/);
+});
