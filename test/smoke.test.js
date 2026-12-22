@@ -82,3 +82,13 @@ test('pinch zoom is disabled while text size stays adjustable',()=>{
   assert.match(app,/Math\.max\(\.5,Math\.min\(1\.5/);
   assert.match(app,/data-font="-0\.1"/);
 });
+
+test('a silent contact is explained instead of a Telegram error code',()=>{
+  const part=app.match(/const REPLY_WINDOW[\s\S]*?(?=async function api)/)[0];
+  const run=new Script(part+';({readable,canReply})').runInThisContext(),now=Date.now()/1000;
+  assert.match(run.readable('Bad Request: BUSINESS_PEER_USAGE_MISSING'),/24 часов/);
+  assert.equal(run.readable('Other error'),'Other error');
+  assert.equal(run.canReply({lastIncoming:now-3600}),true);
+  assert.equal(run.canReply({lastIncoming:now-90000}),false);
+  assert.equal(run.canReply({lastIncoming:0}),false);
+});

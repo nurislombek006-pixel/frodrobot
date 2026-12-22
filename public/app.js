@@ -13,7 +13,7 @@ $('app').innerHTML=`
 <div class="pane" id="pane" hidden><header class="head">${ib('back','back','Назад к чатам','back')}<button class="who" id="who"></button>${ib('findBtn','search','Поиск в чате')}${ib('chatMenu','more','Действия с чатом')}</header>
 <div class="find" id="find" hidden><label class="search">${icon('search')}<input id="fq" type="search" placeholder="Поиск в чате" aria-label="Поиск в чате" autocomplete="off"></label><button class="chip" data-only="deleted">Удалённые</button><button class="chip" data-only="edited">Изменённые</button><button class="chip" data-only="media">С файлами</button>${ib('fx','close','Закрыть поиск')}</div>
 <div class="body"><div class="msgs scroll" id="msgs"><div class="in" id="in"></div></div><button class="dn hide" id="dn" aria-label="К последним сообщениям"><b id="dnN"></b>${icon('down')}</button></div>
-<footer class="foot" id="foot"><div class="box"><div class="md2" id="mode" hidden><span id="modeI"></span><div><b class="ell" id="modeT"></b><span class="ell" id="modeS"></span></div>${ib('modeX','close','Отменить')}</div><div class="cr" id="cr">${ib('emoBtn','smile','Эмодзи')}<textarea id="inp" rows="1" placeholder="Сообщение" aria-label="Сообщение"></textarea>${ib('attBtn','attach','Прикрепить файл')}<input id="file" type="file" hidden></div><div class="rc" id="rc" hidden><span id="rcT">0:00</span><button id="rcX">Отменить</button></div></div><button class="go" id="go" aria-label="Записать голосовое">${icon('mic')}</button></footer>
+<footer class="foot" id="foot"><div class="box"><div class="warn" id="warn" role="note" hidden></div><div class="md2" id="mode" hidden><span id="modeI"></span><div><b class="ell" id="modeT"></b><span class="ell" id="modeS"></span></div>${ib('modeX','close','Отменить')}</div><div class="cr" id="cr">${ib('emoBtn','smile','Эмодзи')}<textarea id="inp" rows="1" placeholder="Сообщение" aria-label="Сообщение"></textarea>${ib('attBtn','attach','Прикрепить файл')}<input id="file" type="file" hidden></div><div class="rc" id="rc" hidden><span id="rcT">0:00</span><button id="rcX">Отменить</button></div></div><button class="go" id="go" aria-label="Записать голосовое">${icon('mic')}</button></footer>
 <footer class="foot" id="off" hidden><div class="off" id="offT"></div></footer></div></main>
 <aside class="info scroll" id="info" hidden></aside>
 <dialog class="dlg" id="dlg"></dialog><dialog class="view" id="view"></dialog><div class="toast" id="toast" role="status"></div>`;
@@ -31,10 +31,14 @@ const timeFmt=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
 const hm=t=>timeFmt.format(t*1000),mmss=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
 const size=b=>b>1048576?(b/1048576).toFixed(1)+' МБ':Math.max(1,Math.round(b/1024))+' КБ';
 function debounce(fn,ms){let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>fn(...a),ms)}}
-let toastT;function toast(s){$('toast').textContent=s;$('toast').classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>$('toast').classList.remove('show'),3200)}
+let toastT;function toast(s){$('toast').textContent=s;$('toast').classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>$('toast').classList.remove('show'),Math.max(3200,s.length*65))}
+// Telegram lets a bot write for an account only within 24 hours of the other person's last message.
+const REPLY_WINDOW=24*3600,SILENT='собеседник не писал больше 24 часов. Ответьте из приложения Telegram';
+const readable=e=>/BUSINESS_PEER_USAGE_MISSING/.test(e)?SILENT:e;
+const canReply=d=>Date.now()/1000-(d.lastIncoming||0)<REPLY_WINDOW;
 async function api(url,data){
   let r;try{r=await fetch(url+(url.includes('?')?'&':'?')+KEY,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})}catch(_){throw new Error('нет связи с сервером')}
-  const j=await r.json().catch(()=>({}));if(!r.ok||!j.ok)throw new Error(j.error||'сервер не ответил');return j;
+  const j=await r.json().catch(()=>({}));if(!r.ok||!j.ok)throw new Error(readable(j.error||'сервер не ответил'));return j;
 }
 // Reconciles children by key and leaves unchanged nodes alone, so scrolling, hover and playback are not disturbed.
 function sync(root,nodes,items){
@@ -194,7 +198,9 @@ function renderHead(){
   const d=byId(cur);if(!d)return;const n=contactName(d),o=cleanName(d.owner&&(d.owner.name||d.owner.short));
   const h=avatar(n,d.chat_id||d.id)+`<div><b class="ell">${esc(n)}</b><small class="ell">${esc([login(d.peer),o&&'аккаунт '+o].filter(Boolean).join(' · ')||'ID '+d.chat_id)}</small></div>`;
   if($('who').innerHTML!==h)$('who').innerHTML=h;
-  const can=d.business_connection_id&&d.connection_enabled;$('foot').hidden=!can;$('off').hidden=!!can;
+  const can=d.business_connection_id&&d.connection_enabled;$('foot').hidden=!can;$('warn').hidden=canReply(d);
+  $('warn').textContent=d.lastIncoming?'Собеседник не писал больше 24 часов, Telegram не даст ответить отсюда. Ответьте из приложения Telegram.':'Входящих сообщений здесь нет, поэтому Telegram может не дать ответить отсюда. Тогда напишите из приложения Telegram.';
+ $('off').hidden=!!can;
   $('offT').textContent=d.business_connection_id?'Бот отключён от этого аккаунта, отвечать отсюда нельзя':'Это чат с самим ботом, отвечать отсюда нельзя';
 }
 
@@ -344,7 +350,7 @@ async function submit(){
 $('go').onclick=submit;inp.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&!touch.matches){e.preventDefault();if(inp.value.trim())submit()}};
 function sendFile(file,type,caption){
   const id=cur,r=mode&&mode.type==='reply'?mode.m:null;if(r)clearMode();
-  const job=p=>new Promise((ok,no)=>{const f=new FormData();f.append('id',id);f.append('kind',type);f.append('caption',caption||'');if(r)f.append('reply_to_message_id',r.id);f.append('file',file,file.name);const x=new XMLHttpRequest();x.open('POST','/api/chat/media?'+KEY);x.upload.onprogress=e=>{p.progress=Math.round(e.loaded/e.total*100);if(cur===id&&!view)draw()};x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch(_){}j.ok?ok(j):no(new Error(j.error||'сервер не ответил'))};x.onerror=()=>no(new Error('нет связи с сервером'));x.send(f)});
+  const job=p=>new Promise((ok,no)=>{const f=new FormData();f.append('id',id);f.append('kind',type);f.append('caption',caption||'');if(r)f.append('reply_to_message_id',r.id);f.append('file',file,file.name);const x=new XMLHttpRequest();x.open('POST','/api/chat/media?'+KEY);x.upload.onprogress=e=>{p.progress=Math.round(e.loaded/e.total*100);if(cur===id&&!view)draw()};x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch(_){}j.ok?ok(j):no(new Error(readable(j.error||'сервер не ответил')))};x.onerror=()=>no(new Error('нет связи с сервером'));x.send(f)});
   deliver(id,addPending(id,{text:caption||'',upload:{name:file.name},reply:r?replyInfo(r):null,job}),job);
 }
 function chooseFile(f){
@@ -405,6 +411,7 @@ function connect(){
 // A tab left in the background disconnects after a minute, so it does not keep the server busy.
 document.addEventListener('visibilitychange',()=>{clearTimeout(hideT);if(document.hidden)hideT=setTimeout(()=>{if(es){es.close();es=null;live=false}},60000);else if(es)refreshAll();else connect()});
 setInterval(()=>{if(!document.hidden&&!live)refreshAll()},10000);
+setInterval(()=>{if(cur)renderHead()},60000);
 if(history.state&&history.state.chat)history.replaceState(null,'');
 sizeInput();
 (async function start(){
