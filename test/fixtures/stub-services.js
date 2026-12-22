@@ -9,6 +9,7 @@ pg.Pool.prototype.query=async function(sql,params=[]){
     console.log('SAVE_MESSAGE');
     if(!globalThis.stubFailed){globalThis.stubFailed=true;throw new Error('Connection terminated unexpectedly')}
   }
+  if(/connection_user_id/.test(sql))console.log('CHAT_LIST '+JSON.stringify({sql,params}));
   if(/m\.media is not null/.test(sql))console.log('GET_MEDIA '+JSON.stringify({sql,params}));
   return{rows:[],rowCount:0};
 };

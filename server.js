@@ -111,7 +111,8 @@ async function getOwner(connectionId){ if(!connectionId)return null; let r=await
 async function dirOf(m){ const chat=m.chat||{}, sender=m.from||{}; const sName=uname(sender), sShort=shortUser(sender), sId=String(sender.id||''); const chName=cname(chat), chShort=shortChat(chat), chId=String(chat.id||''); if(isBusiness(m)){ const o=await getOwner(m.business_connection_id); const oName=o?.name||fallbackOwner(), oShort=o?.shortName||fallbackOwner(), oId=String(o?.id||''); if(isPrivate(chat)&&sender.id&&chat.id&&String(sender.id)===String(chat.id)){return{side:'left',from:sName,fromShort:sShort,fromId:sId,to:oName,toShort:oShort,toId:oId,dialog:`${oName} ↔ ${chName}`,dialogShort:`${oShort} ↔ ${chShort}`}} if(isPrivate(chat)){return{side:'right',from:sName,fromShort:oShort,fromId:sId,to:chName,toShort:chShort,toId:chId,dialog:`${oName} ↔ ${chName}`,dialogShort:`${oShort} ↔ ${chShort}`}} }
  return{side:'left',from:sName,fromShort:sShort,fromId:sId,to:chName,toShort:chShort,toId:chId,dialog:chName,dialogShort:chShort} }
 async function dialogMeta(id){ const r=await q('select * from dialogs where id=$1',[id]); const x=r.rows[0]; if(!x)return null; return{id:x.id,short_id:x.short_id,business_connection_id:x.business_connection_id,chat_id:x.chat_id,title:x.title,shortTitle:x.short_title,owner:x.owner||{},peer:x.peer||{},notified:x.notified,pinned:!!x.pinned,archived:!!x.archived,created_at:Number(x.created_at||0),updated_at:Number(x.updated_at||0)} }
-// Open admin pages listen on /api/events and get the id of each chat that changed.
+// Open admin pages listen on /api/events and get the id of each chat that changed
+// ("~id" when only its list entry did, empty when accounts changed).
 const eventClients=new Set();
 function announce(dialogId){for(const res of eventClients)res.write('data: '+dialogId+'\n\n')}
 function openEvents(req,res){
@@ -423,13 +424,13 @@ async function apiDialogState(req,res){
     // Read: up to the last message. Unread: the last incoming message counts as new again.
     if(!value&&!(await q(`select 1 from messages where dialog_id=$1 and side='left' limit 1`,[d.id])).rows.length)return json(res,{ok:false,error:'в этом чате нет входящих сообщений'},400);
     await q(value?`update dialogs set read_date=greatest(coalesce(read_date,0),(select coalesce(max(date_ts),0) from messages where dialog_id=$1)) where id=$1`:`update dialogs set read_date=(select coalesce(max(date_ts),1)-1 from messages where dialog_id=$1 and side='left') where id=$1`,[d.id]);
-    announce('');
+    announce('~'+d.id);
     return json(res,{ok:true});
   }
   if(!['pin','archive'].includes(action))return json(res,{ok:false,error:'Неизвестное действие'},400);
   const column=action==='pin'?'pinned':'archived';
   await q(`update dialogs set ${column}=$2 where id=$1`,[d.id,value]);
-  announce('');
+  announce('~'+d.id);
   await audit(action==='pin'?'pin_dialog':'archive_dialog',d.id,'',{value});
   return json(res,{ok:true});
 }
@@ -488,14 +489,18 @@ async function apiChat(req,res){
     }
     return json(res,{ok:true,dialog:d})
   }
-  const ownerQueries=Promise.all([
+  // The page loads every chat once, then asks only for the ones that changed.
+  let ids=null;
+  if(req.query.ids){try{ids=JSON.parse(req.query.ids)}catch{}if(!Array.isArray(ids))return json(res,{ok:false,error:'Bad ids'},400);ids=ids.slice(0,100).map(String)}
+  const ownerQueries=ids?Promise.resolve(null):Promise.all([
       q(`select id,user_id,user_name,user_short,user_chat_id,is_enabled,saved_at,date_ts from business_connections order by coalesce(saved_at,0) desc,coalesce(date_ts,0) desc`),
       q(`select business_connection_id,max(owner->>'id') owner_id from dialogs where business_connection_id is not null group by business_connection_id`),
       q(`select coalesce(nullif(c.user_id,''),nullif(d.owner->>'id',''),d.business_connection_id) owner_id,max(d.owner->>'name') owner_name,max(d.owner->>'short') owner_short,count(distinct d.id)::int dialog_count from dialogs d left join business_connections c on c.id=d.business_connection_id group by 1`)
   ]);
   ownerQueries.catch(()=>{});
-  const r=await q(`select d.*,c.user_id connection_user_id,c.is_enabled connection_enabled,l.plain last_text,l.side last_side,l.deleted last_deleted,l.date_ts last_date,(select count(*)::int from messages m where m.dialog_id=d.id and m.side='left' and m.date_ts>coalesce(d.read_date,0)) unread from dialogs d left join business_connections c on c.id=d.business_connection_id left join lateral (select plain,side,deleted,date_ts from messages m where m.dialog_id=d.id order by coalesce(date_ts,0) desc,message_id desc limit 1) l on true order by d.pinned desc,d.updated_at desc limit 300`);
-  const dialogs=r.rows.map(x=>({id:x.id,short_id:x.short_id,business_connection_id:x.business_connection_id,owner_id:String(x.owner?.id||x.connection_user_id||x.business_connection_id||''),connection_enabled:x.connection_enabled===true,chat_id:x.chat_id,title:x.title,shortTitle:x.short_title,owner:x.owner||{},peer:x.peer||{},pinned:!!x.pinned,updated_at:Number(x.updated_at||0),unread:x.unread||0,lastText:x.last_text||'',lastSide:x.last_side||'',lastDeleted:!!x.last_deleted,lastDate:Number(x.last_date||0)}));
+  const r=await q(`select d.*,c.user_id connection_user_id,c.is_enabled connection_enabled,l.plain last_text,l.side last_side,l.deleted last_deleted,l.date_ts last_date,(select count(*)::int from messages m where m.dialog_id=d.id and m.side='left' and m.date_ts>coalesce(d.read_date,0)) unread from dialogs d left join business_connections c on c.id=d.business_connection_id left join lateral (select plain,side,deleted,date_ts from messages m where m.dialog_id=d.id order by coalesce(date_ts,0) desc,message_id desc limit 1) l on true${ids?' where d.id=any($1::text[])':''} order by d.pinned desc,d.updated_at desc`,ids?[ids]:[]);
+  const dialogs=r.rows.map(x=>({id:x.id,short_id:x.short_id,business_connection_id:x.business_connection_id,owner_id:String(x.connection_user_id||x.owner?.id||x.business_connection_id||''),connection_enabled:x.connection_enabled===true,chat_id:x.chat_id,title:x.title,shortTitle:x.short_title,owner:x.owner||{},peer:x.peer||{},pinned:!!x.pinned,updated_at:Number(x.updated_at||0),unread:x.unread||0,lastText:x.last_text||'',lastSide:x.last_side||'',lastDeleted:!!x.last_deleted,lastDate:Number(x.last_date||0)}));
+  if(ids)return json(res,{ok:true,dialogs});
   let owners=[];
   try{
     const [cr,linkRows,counts]=await ownerQueries;

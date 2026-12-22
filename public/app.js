@@ -71,7 +71,9 @@ function copy(text,done){navigator.clipboard.writeText(text).then(()=>toast(done
 /* ---------- chat list ---------- */
 let dialogs=[],owners=[],tab='all',cur=null,loaded=false,found=null,listNodes=new Map(),tabsHtml='';
 const byId=id=>dialogs.find(d=>d.id===id);
-function rowTime(t){if(!t)return '';const d=new Date(t*1000),n=new Date();if(d.toDateString()===n.toDateString())return hm(t);if(n-d<6*864e5)return d.toLocaleDateString('ru-RU',{weekday:'short'});return d.toLocaleDateString('ru-RU',d.getFullYear()===n.getFullYear()?{day:'numeric',month:'short'}:{day:'2-digit',month:'2-digit',year:'2-digit'})}
+const LIST_STEP=120;let listMax=LIST_STEP;
+const weekFmt=new Intl.DateTimeFormat('ru-RU',{weekday:'short'}),dayFmt=new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'short'}),yearFmt=new Intl.DateTimeFormat('ru-RU',{day:'2-digit',month:'2-digit',year:'2-digit'});
+function rowTime(t){if(!t)return '';const d=new Date(t*1000),n=new Date();if(d.toDateString()===n.toDateString())return hm(t);if(n-d<6*864e5)return weekFmt.format(d);return (d.getFullYear()===n.getFullYear()?dayFmt:yearFmt).format(d)}
 function rowHtml(d,m){
   const n=contactName(d),t=m||{plain:d.lastText,side:d.lastSide,deleted:d.lastDeleted,date:d.lastDate||d.updated_at/1000},draft=!m&&d.id!==cur&&store.getItem('draft:'+d.id);
   const pv=draft?'<i>Черновик: </i>'+esc(draft):(t.deleted?'<i>Удалено: </i>':t.side==='right'?'<b>Вы: </b>':'')+esc(t.plain||'Нет сообщений');
@@ -89,7 +91,7 @@ function renderList(){
   if(!loaded)return;renderTabs();
   const q=$('q').value.trim(),low=q.toLocaleLowerCase('ru'),inTab=d=>tab==='all'||(tab==='unread'?d.unread||d.id===cur:'o:'+d.owner_id===tab);
   const shown=dialogs.filter(d=>q?[contactName(d),login(d.peer),d.chat_id].join(' ').toLocaleLowerCase('ru').includes(low):inTab(d));
-  const items=shown.map(d=>({key:d.id,tag:'button',data:{id:d.id},cls:'row'+(d.id===cur?' on':''),html:rowHtml(d)}));
+  listTotal=shown.length;const items=shown.slice(0,listMax).map(d=>({key:d.id,tag:'button',data:{id:d.id},cls:'row'+(d.id===cur?' on':''),html:rowHtml(d)}));
   if(q){
     if(items.length)items.unshift({key:'#c',cls:'sec',html:'Чаты'});
     const hits=found&&found.q===q?found.list.filter(m=>byId(m.dialog_id)):[];
@@ -99,27 +101,39 @@ function renderList(){
   }else if(!items.length)items.push({key:'#n',cls:'none',html:tab==='unread'?'Новых сообщений нет':'Чатов пока нет. Они появятся, когда подключённый аккаунт получит сообщение.'});
   sync($('list'),listNodes,items);
 }
-async function loadList(){
-  const j=await api('/api/chat');dialogs=j.dialogs;owners=j.owners||[];loaded=true;
+let listTotal=0;
+// Rows are added while scrolling, so thousands of chats stay light.
+$('list').addEventListener('scroll',()=>{const l=$('list');if(listMax<listTotal&&l.scrollHeight-l.scrollTop-l.clientHeight<900){listMax+=LIST_STEP;renderList()}},{passive:true});
+function resetList(){listMax=LIST_STEP;renderList();$('list').scrollTop=0}
+async function loadList(ids){
+  const j=await api('/api/chat'+(ids?'?ids='+encodeURIComponent(JSON.stringify(ids)):''));
+  if(ids){const map=new Map(dialogs.map(d=>[d.id,d]));for(const d of j.dialogs)map.set(d.id,d);dialogs=[...map.values()].sort((a,b)=>b.pinned-a.pinned||b.updated_at-a.updated_at)}else{dialogs=j.dialogs;owners=j.owners||[]}
+  loaded=true;
   if(cur&&!byId(cur))closeChat();renderList();if(cur){renderHead();markRead()}
 }
-const refreshList=debounce(()=>loadList().catch(()=>{}),150);
+let changed=new Set();
+const flushList=debounce(()=>{const ids=changed;changed=new Set();loadList(ids.has('')||ids.size>50||!loaded?null:[...ids]).catch(()=>{})},150);
+// Without an id the whole list is reloaded.
+function refreshList(id){changed.add(id||'');flushList()}
 $('list').addEventListener('click',e=>{if(held){held=false;return}const r=e.target.closest('.row');if(r)openChat(r.dataset.id,r.dataset.msg)});
 // The conversation starts loading on press, before the click completes.
 $('list').addEventListener('pointerdown',e=>{const r=e.target.closest('.row');if(r&&e.button===0)fetchChat(r.dataset.id).catch(()=>{})});
 $('list').addEventListener('contextmenu',e=>{const r=e.target.closest('.row'),d=r&&byId(r.dataset.id);if(d){e.preventDefault();openMenu(dialogMenu(d),e.clientX,e.clientY)}});
 let held=false,holdT;$('list').addEventListener('touchstart',e=>{held=false;clearTimeout(holdT);const r=e.target.closest('.row'),t=e.touches[0],x=t.clientX,y=t.clientY;if(r)holdT=setTimeout(()=>{const d=byId(r.dataset.id);if(d&&!document.querySelector('.menu')){held=true;openMenu(dialogMenu(d),x,y)}},480)},{passive:true});
 for(const n of ['touchmove','touchend','touchcancel'])$('list').addEventListener(n,()=>clearTimeout(holdT),{passive:true});
-$('tabs').onclick=e=>{const b=e.target.closest('[data-tab]');if(b){tab=b.dataset.tab;renderList();$('list').scrollTop=0}};
+$('tabs').onclick=e=>{const b=e.target.closest('[data-tab]');if(b){tab=b.dataset.tab;resetList()}};
+$('tabs').addEventListener('wheel',e=>{if(!e.deltaX){$('tabs').scrollLeft+=e.deltaY;e.preventDefault()}},{passive:false});
 const searchAll=debounce(async()=>{const q=$('q').value.trim();if(q.length<2)return;let list=[];try{list=(await api('/api/search?q='+encodeURIComponent(q))).messages}catch(e){toast('Поиск не сработал: '+e.message)}if(q===$('q').value.trim()){found={q,list};renderList()}},300);
-$('q').oninput=()=>{$('qx').hidden=!$('q').value;renderList();searchAll()};$('qx').onclick=()=>{$('q').value='';$('q').oninput();$('q').focus()};
-function setDialog(d,action,value,local){Object.assign(d,local);renderList();api('/api/chat/dialog',{id:d.id,action,value}).catch(e=>{toast('Не сохранено: '+e.message);refreshList()})}
+$('q').oninput=()=>{$('qx').hidden=!$('q').value;resetList();searchAll()};$('qx').onclick=()=>{$('q').value='';$('q').oninput();$('q').focus()};
+function setDialog(d,action,value,local){Object.assign(d,local);renderList();api('/api/chat/dialog',{id:d.id,action,value}).catch(e=>{toast('Не сохранено: '+e.message);refreshList(d.id)})}
 const dialogMenu=d=>[
-  {icon:'pin',label:d.pinned?'Открепить':'Закрепить',run:()=>{setDialog(d,'pin',!d.pinned,{pinned:!d.pinned});refreshList()}},
+  {icon:'pin',label:d.pinned?'Открепить':'Закрепить',run:()=>{setDialog(d,'pin',!d.pinned,{pinned:!d.pinned});refreshList(d.id)}},
   d.unread?{icon:'check',label:'Прочитано',run:()=>setDialog(d,'read',true,{unread:0})}:{icon:'chat',label:'Пометить непрочитанным',run:()=>{if(d.id===cur)closeChat();setDialog(d,'read',false,{unread:1})}}
 ];
 $('menuBtn').onclick=e=>{const r=$('menuBtn').getBoundingClientRect();openMenu([{icon:'users',label:'Аккаунты',run:accountsDialog},{icon:'check',label:'Прочитать все чаты',run:()=>{for(const d of dialogs)if(d.unread)setDialog(d,'read',true,{unread:0})}},{icon:'gear',label:'Настройки',run:settingsDialog}],r.left,r.bottom+4)};
-function accountsDialog(){dialog('Аккаунты',owners.map(o=>{const n=cleanName(o.name||o.short)||'Business-аккаунт';return `<div class="acc">${avatar(n,o.id)}<div><b class="ell">${esc(n)}</b><small>${esc([login(o),o.user_id&&'ID '+o.user_id,plural(o.dialog_count||0,'чат','чата','чатов')].filter(Boolean).join(' · '))}</small><small class="${o.connected?'':'bad'}">${o.connected?'Бот подключён':'Бот отключён, новые сообщения не сохраняются'}</small></div></div>`}).join('')||'Подключённых аккаунтов пока нет',[{label:'Закрыть'}])}
+function accountsDialog(){const el=dialog('Аккаунты',owners.map(o=>{const n=cleanName(o.name||o.short)||'Business-аккаунт';return `<button class="acc" data-owner="${esc(o.id)}">${avatar(n,o.id)}<div><b class="ell">${esc(n)}</b><small>${esc([login(o),o.user_id&&'ID '+o.user_id,plural(o.dialog_count||0,'чат','чата','чатов')].filter(Boolean).join(' · '))}</small><small class="${o.connected?'':'bad'}">${o.connected?'Бот подключён':'Бот отключён, новые сообщения не сохраняются'}</small></div></button>`}).join('')||'Подключённых аккаунтов пока нет',[{label:'Закрыть'}]);
+  el.querySelector('.in2').onclick=e=>{const b=e.target.closest('[data-owner]');if(!b)return;el.close();tab=owners.length>1?'o:'+b.dataset.owner:'all';$('q').value='';$('qx').hidden=true;resetList();const t=$('tabs').querySelector('.on');if(t)t.scrollIntoView({inline:'center',block:'nearest'})};
+}
 function settingsDialog(){
   const t=store.getItem('frod_theme')||'auto';
   const d=dialog('Настройки',`<div class="lab">Тема</div><div class="seg">${[['auto','Как в системе'],['light','Светлая'],['dark','Тёмная']].map(x=>`<button data-theme-set="${x[0]}" class="${x[0]===t?'on':''}">${x[1]}</button>`).join('')}</div><div class="lab">Размер текста</div><div class="fs"><button data-font="-0.1" aria-label="Уменьшить текст">A−</button><span id="pct">${Math.round(fontScale()*100)}%</span><button data-font="0.1" aria-label="Увеличить текст">A+</button></div><div class="lab">Резервная копия</div><p class="hint">В файле все переписки, храните его в надёжном месте.</p><div class="ln"><a href="/export?${KEY}">Скачать</a><a href="/import?${KEY}">Восстановить</a></div>`,[{label:'Готово'}]);
@@ -318,7 +332,7 @@ const now=()=>Math.floor(Date.now()/1000);
 function addPending(id,extra){const p=Object.assign({id:'tmp'+(++tmp),side:'right',date:now(),state:'wait'},extra);chatOf(id).pend.push(p);if(view)stopFind(true);stick=true;missed=0;draw(new Set([p.id]));return p}
 const replyInfo=m=>({message_id:m.id,author:m.side==='right'?'Вы':contactName(byId(cur)),text:ownText(m)||m.plain||''});
 // The message is shown at once; requests run one by one so the order is kept.
-function deliver(id,p,job){p.state='wait';queue=queue.then(async()=>{try{const j=await job(p);p.state='';p.sentId=String(j.message_id||'');await fetchChat(id).catch(()=>{})}catch(e){p.state='fail';toast('Не отправлено: '+e.message)}if(cur===id&&!view)draw();refreshList()})}
+function deliver(id,p,job){p.state='wait';queue=queue.then(async()=>{try{const j=await job(p);p.state='';p.sentId=String(j.message_id||'');await fetchChat(id).catch(()=>{})}catch(e){p.state='fail';toast('Не отправлено: '+e.message)}if(cur===id&&!view)draw();refreshList(id)})}
 function retry(p){deliver(cur,p,p.job);draw()}
 async function submit(){
   if(recorder)return stopRecord(true);const text=inp.value.trim(),id=cur;if(!text)return startRecord();
@@ -386,7 +400,7 @@ function connect(){
   if(es)return;es=new EventSource('/api/events?'+KEY);
   es.onopen=()=>{live=true;$('net').classList.remove('show');refreshAll()};
   es.onerror=()=>{live=false;$('net').classList.add('show');if(es&&es.readyState===2){es=null;setTimeout(()=>{if(!document.hidden)connect()},5000)}};
-  es.onmessage=e=>{refreshList();if(e.data===cur)fetchChat(cur).then(markRead,()=>{});else{const c=chats.get(e.data);if(c&&c.ready)fetchChat(e.data).catch(()=>{})}};
+  es.onmessage=e=>{if(e.data[0]==='~')return refreshList(e.data.slice(1));refreshList(e.data);if(e.data===cur)fetchChat(cur).then(markRead,()=>{});else{const c=chats.get(e.data);if(c&&c.ready)fetchChat(e.data).catch(()=>{})}};
 }
 // A tab left in the background disconnects after a minute, so it does not keep the server busy.
 document.addEventListener('visibilitychange',()=>{clearTimeout(hideT);if(document.hidden)hideT=setTimeout(()=>{if(es){es.close();es=null;live=false}},60000);else if(es)refreshAll();else connect()});

@@ -99,3 +99,12 @@ test('page assets are public and cached, files are isolated',async t=>{
   assert.equal(f.status,200);assert.match(f.headers.get('content-security-policy'),/sandbox/);
   assert.doesNotMatch(f.headers.get('content-type')||'',/html/);
 });
+
+test('the chat list is complete and can be refreshed by id',async t=>{
+  const s=await start(t);
+  for(const [query,status] of [['',200],['&ids='+encodeURIComponent('["a"]'),200],['&ids=oops',400]])assert.equal((await fetch(s.base+'/api/chat?key=view'+query)).status,status);
+  const list=s.output().split('\n').filter(x=>x.startsWith('CHAT_LIST ')).map(x=>JSON.parse(x.slice(10)));
+  assert.equal(list.length,2);
+  assert.doesNotMatch(list[0].sql,/limit \d+$/);
+  assert.deepEqual(list[1].params,[['a']]);
+});
