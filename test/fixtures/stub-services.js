@@ -20,6 +20,10 @@ globalThis.fetch=async(url,init)=>{
   if(process.env.STUB_TELEGRAM==='down')throw new TypeError('fetch failed',{cause:{code:'UND_ERR_CONNECT_TIMEOUT'}});
   let body={};try{body=JSON.parse(init?.body)}catch{}
   if(body.chat_id)console.log('SENT '+JSON.stringify(body));
+  if(process.env.STUB_OFFLINE&&body.chat_id&&(globalThis.stubTries=(globalThis.stubTries||0)+1)<=Number(process.env.STUB_OFFLINE)){
+    console.log('OFFLINE');
+    throw new TypeError('fetch failed',{cause:{code:'UND_ERR_CONNECT_TIMEOUT'}});
+  }
   if(process.env.STUB_LIMIT&&body.chat_id&&(globalThis.stubSends=(globalThis.stubSends||0)+1)<=Number(process.env.STUB_LIMIT)){
     console.log('LIMITED');
     return new Response(JSON.stringify({ok:false,error_code:429,description:'Too Many Requests: retry after 1',parameters:{retry_after:1}}),{status:429});

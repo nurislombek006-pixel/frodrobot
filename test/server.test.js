@@ -148,3 +148,12 @@ test('the server keeps itself awake through its public address',async t=>{
   await pause(300);
   assert.ok(s.output().split('WAKE https://bot.example/health').length>2);
 });
+
+test('a notification is sent once Telegram can be reached again',async t=>{
+  const s=await start(t,{STUB_OFFLINE:'3'});
+  await s.hook(hello);
+  const reports=()=>s.output().split('\n').filter(x=>x.startsWith('DELIVERED ')&&x.includes('НОВОЕ СООБЩЕНИЕ')).length;
+  for(let i=0;i<100&&!reports();i++)await pause(100);
+  assert.equal(s.output().split('OFFLINE').length-1,3);
+  assert.equal(reports(),1);
+});
