@@ -15,10 +15,16 @@ pg.Pool.prototype.query=async function(sql,params=[]){
   return{rows:[],rowCount:0};
 };
 globalThis.fetch=async(url,init)=>{
+  if(String(url).endsWith('/health')){console.log('WAKE '+url);return new Response('ok')}
   console.log('TELEGRAM '+String(url).split('/').pop());
   if(process.env.STUB_TELEGRAM==='down')throw new TypeError('fetch failed',{cause:{code:'UND_ERR_CONNECT_TIMEOUT'}});
   let body={};try{body=JSON.parse(init?.body)}catch{}
   if(body.chat_id)console.log('SENT '+JSON.stringify(body));
+  if(process.env.STUB_LIMIT&&body.chat_id&&(globalThis.stubSends=(globalThis.stubSends||0)+1)<=Number(process.env.STUB_LIMIT)){
+    console.log('LIMITED');
+    return new Response(JSON.stringify({ok:false,error_code:429,description:'Too Many Requests: retry after 1',parameters:{retry_after:1}}),{status:429});
+  }
+  if(body.chat_id)console.log('DELIVERED '+JSON.stringify(body));
   if(process.env.STUB_NOT_STARTED&&String(body.chat_id)===process.env.STUB_NOT_STARTED)return new Response(JSON.stringify({ok:false,error_code:403,description:"Forbidden: bot can't initiate conversation with a user"}),{status:403});
   return new Response(JSON.stringify({ok:true,result:{file_path:'stub'}}));
 };

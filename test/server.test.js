@@ -129,3 +129,22 @@ test('the account owner still gets the copy, and a bot that was not started is e
   assert.match(warning.text,/нажмёт «Старт»/);
   assert.doesNotMatch(warning.text,/error_code/);
 });
+
+test('a rate-limited notification is sent again, in order, without holding up the webhook',async t=>{
+  const s=await start(t,{STUB_LIMIT:'2'});
+  const from=Date.now();
+  for(let id=1;id<=3;id++)assert.equal((await s.hook({message:{message_id:id,date:1,from:{id:7,first_name:'A'},chat:{id:7,type:'private'},text:'text-'+id}})).status,200);
+  assert.ok(Date.now()-from<1000);
+  const delivered=()=>s.output().split('\n').filter(x=>x.startsWith('DELIVERED ')).map(x=>JSON.parse(x.slice(10)).text);
+  for(let i=0;i<150&&delivered().filter(x=>/text-/.test(x)).length<3;i++)await pause(100);
+  assert.equal(s.output().split('LIMITED').length-1,2);
+  assert.deepEqual(delivered().filter(x=>/text-/.test(x)).map(x=>x.match(/text-\d/)[0]),['text-1','text-2','text-3']);
+  assert.equal(delivered().filter(x=>/НОВЫЙ ЧАТ/.test(x)).length,1);
+});
+
+test('the server keeps itself awake through its public address',async t=>{
+  const s=await start(t,{RENDER_EXTERNAL_URL:'https://bot.example',KEEP_AWAKE_MS:'50'});
+  assert.equal(await(await fetch(s.base+'/health')).text(),'ok');
+  await pause(300);
+  assert.ok(s.output().split('WAKE https://bot.example/health').length>2);
+});

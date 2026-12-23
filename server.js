@@ -7,6 +7,8 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { appPage } from './lib/app-page.js';
+import { enqueue,withRetry,drain } from './lib/outbox.js';
+import { keepAwake } from './lib/keep-awake.js';
 
 const app = express();
 app.use(express.json({ limit: '25mb' }));
@@ -80,9 +82,12 @@ function fmt(ts){ if(!ts) return 'неизвестно'; return new Intl.DateTim
 function fmtNow(){ return new Intl.DateTimeFormat('ru-RU',{timeZone:'Asia/Tashkent',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).format(new Date()).replace(',',' •') }
 function origin(req){return `${req.headers['x-forwarded-proto']||req.protocol||'https'}://${req.headers['x-forwarded-host']||req.headers.host}`}
 function okKey(req){return req.query.key && String(req.query.key)===String(VIEWER_KEY)}
-async function tg(method,payload){ const result=await telegramJson(BOT_TOKEN,method,payload); if(!result?.ok)console.log('TG error',method,result?.description||result); return result }
+async function tg(method,payload){ const call=()=>telegramJson(BOT_TOKEN,method,payload); const queued=method.startsWith('send')&&payload?.chat_id&&!payload.business_connection_id; const result=await(queued?enqueue(payload.chat_id,call):call()); if(!result?.ok)console.log('TG error',method,result?.description||result); return result }
 async function send(chat_id,text){ if(!chat_id) return; return tg('sendMessage',{chat_id,text:String(text).slice(0,3900),parse_mode:'HTML',disable_web_page_preview:true}) }
-async function owner(text){ if(OWNER_ID) return send(OWNER_ID,text) }
+// Notifications are not awaited: a long queue must not hold up the webhook, or
+// Telegram gives up on the request and delivers the same update again.
+function notifyLater(chat_id,text){ send(chat_id,text).catch(e=>console.error('Notification failed:',e)) }
+function owner(text){ if(OWNER_ID)notifyLater(OWNER_ID,text) }
 function uname(u){ if(!u) return 'unknown'; let n=[u.first_name,u.last_name].filter(Boolean).join(' '); if(u.username) n+=` (@${u.username})`; return n || String(u.id||'unknown') }
 function shortUser(u){ if(!u) return 'unknown'; if(u.username) return `@${u.username}`; const n=[u.first_name,u.last_name].filter(Boolean).join(' '); return n ? `${n} (ID:${u.id||'unknown'})` : `ID:${u.id||'unknown'}` }
 function cname(c){ if(!c) return 'unknown'; let n=c.title || [c.first_name,c.last_name].filter(Boolean).join(' '); if(c.username) n+=` (@${c.username})`; return n || String(c.id||'unknown') }
@@ -222,7 +227,7 @@ async function restoreRepliedMedia(m){
       const ownerResult=await sendRecoveredMediaToTarget(OWNER_ID,media,ownerCaption);
 
       if(!ownerResult?.ok){
-        await owner(
+        owner(
           `⚠️ <b>Не удалось отправить копию владельцу</b>\n\n`+
           `Media ID: <code>${esc(originalId||'')}</code>\n`+
           `<code>${esc(JSON.stringify(ownerResult||{}))}</code>`
@@ -232,7 +237,7 @@ async function restoreRepliedMedia(m){
 
     if(!fromContact && !result?.ok && OWNER_ID){
       const notStarted=/can't initiate conversation|bot was blocked/i.test(result?.description||'');
-      await owner(
+      owner(
         `⚠️ <b>Не удалось отправить восстановленное медиа пользователю</b>\n\n`+
         `Кому: <code>${esc(target)}</code>\n`+
         `Media ID: <code>${esc(originalId||'')}</code>\n`+
@@ -247,7 +252,7 @@ async function trim(dialogId){ await q(`delete from messages where dialog_id=$1 
 async function onMessage(req,m){ const dir=await dirOf(m); if(m.reply_to_message) restoreRepliedMedia(m).catch(e=>console.error('restoreRepliedMedia async error:',e)); const d=await getOrCreateDialog(m,dir); let stored=buildMsg(m,dir,d.id); stored=await cacheSelfDestructMediaIfNeeded(m,stored); await upMsg(stored); d.updated_at=now(); await upDialog(d); await trim(d.id); await notify(req,d); await reportNewMessage(d,stored) }
 async function oldMsg(dialogId,messageId){ const d=await dialogMeta(dialogId); const m=await getMsg(dialogId,messageId); if(!m)return null; return{text:m.text||m.plain||'',from_id:m.from_id,from_name:m.author_full,from_short:m.author,to_id:d?.owner?.id||'',to_name:d?.owner?.name||'',to_short:d?.owner?.short||'',dialog_name:d?.title||'',dialog_short:d?.shortTitle||'',message_id:m.message_id,date:m.date} }
 async function onEdit(req,m){ const dir=await dirOf(m); const d=await getOrCreateDialog(m,dir); const old=await oldMsg(d.id,String(m.message_id||'')); const before=await getMsg(d.id,String(m.message_id||'')); if(old&&before.edited&&before.old_text&&before.edit_date===Number(m.edit_date||m.date))old.text=before.old_text; const cur=buildMsg(m,dir,d.id); const newText=m.text||m.caption||textOf(m); await q(`insert into messages(dialog_id,message_id,side,from_id,author,author_full,to_id,to_name,text,plain,date_ts,time_text,edited,edit_date,old_text,deleted,media,reply,raw_type,saved_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13,$14,false,$15,$16,$17,$18) on conflict(dialog_id,message_id) do update set text=excluded.text,plain=excluded.plain,edited=true,edit_date=excluded.edit_date,old_text=case when messages.old_text is null or messages.old_text='' then excluded.old_text else messages.old_text end,time_text=excluded.time_text,media=excluded.media,reply=excluded.reply,saved_at=excluded.saved_at`,[cur.dialog_id,cur.message_id,cur.side,cur.from_id,cur.author,cur.author_full,cur.to_id,cur.to_name,newText,textOf(m),cur.date_ts,fmt(m.edit_date||m.date),m.edit_date||m.date,old?.text||'',JSON.stringify(cur.media||null),JSON.stringify(cur.reply||null),cur.raw_type,now()]); d.updated_at=now(); await upDialog(d); await notify(req,d); await sendChanged(m.business_connection_id, makeEditReport(m,old,dir)); }
-async function sendChanged(conn,text){ if(!conn)return; const o=await getOwner(conn); if(o?.chatId&&String(o.chatId)!==OWNER_ID) await send(o.chatId,text) }
+async function sendChanged(conn,text){ if(!conn)return; const o=await getOwner(conn); if(o?.chatId&&String(o.chatId)!==OWNER_ID) notifyLater(o.chatId,text) }
 function makeEditReport(m,old,dir){ const nt=textOf(m); const mid=m.message_id||''; return `✏️ <b>ИЗМЕНЕНО СООБЩЕНИЕ</b>\n${line()}\n\nОт: <b>${esc(dir.from)}</b>\nID: <code>${esc(dir.fromId||'')}</code>\n\nКому: <b>${esc(dir.to)}</b>\nMsg ID: <code>${esc(mid)}</code>\nВремя: <code>${esc(fmt(m.edit_date||m.date))}</code>\n\n${old?`<b>Было:</b>\n<blockquote>${esc(old.text||'[пусто]')}</blockquote>\n<b>Стало:</b>\n<blockquote>${esc(nt||'[пусто]')}</blockquote>`:`⚠️ Старый текст не найден.\n\n<b>Сейчас:</b>\n<blockquote>${esc(nt||'[пусто]')}</blockquote>`}` }
 async function onDelete(req,data){ const conn=data.business_connection_id||'normal', chatId=data.chat?.id||'unknown_chat', o=await getOwner(conn); let last=await findDialogForIdentity(conn,chatId,o?.id||''), dialogId=last?.id||`${conn}:${chatId}`, ids=data.message_ids||[], reps=[]; for(const mid of ids.slice(0,50)){ const old=await oldMsg(dialogId,String(mid)); if(!last){last={id:dialogId,short_id:sid(),business_connection_id:data.business_connection_id||null,chat_id:String(chatId),title:`${o?.name||fallbackOwner()} ↔ ${cname(data.chat)}`,shortTitle:`${o?.shortName||fallbackOwner()} ↔ ${shortChat(data.chat)}`,owner:{id:o?.id||'',name:o?.name||fallbackOwner(),short:o?.shortName||fallbackOwner()},peer:{id:String(chatId),name:cname(data.chat),short:shortChat(data.chat)},notified:false,created_at:now(),updated_at:now()}}
    const ex=await getMsg(dialogId,String(mid)); if(ex){ await q(`update messages set deleted=true,text=case when text='' or text is null then $3 else text end,plain=case when plain='' or plain is null then $3 else plain end,time_text=$4,saved_at=$5 where dialog_id=$1 and message_id=$2`,[dialogId,String(mid),old?.text||ex.text||ex.plain||'[сообщение удалено]',fmtNow(),now()]); } else { await q(`insert into messages(dialog_id,message_id,side,from_id,author,author_full,to_id,to_name,text,plain,date_ts,time_text,edited,old_text,deleted,raw_type,saved_at) values($1,$2,'left',$3,$4,$5,$6,$7,$8,$8,$9,$10,false,'',true,'deleted',$11) on conflict(dialog_id,message_id) do update set deleted=true`,[dialogId,String(mid),old?.from_id||'',old?.from_short||'unknown',old?.from_name||'unknown',old?.to_id||o?.id||'',old?.to_name||o?.name||'',old?.text||'[сообщение удалено]',old?.date||unix(),fmtNow(),now()]); }
@@ -262,17 +267,22 @@ async function reportNewMessage(d,x){
   const media=x.media?`\n📎 Медиа: <code>${esc(x.media.label||x.media.type||'media')}</code>\nMedia ID: <code>${esc(x.message_id||'')}</code>`:'';
   const text=x.text||x.plain||'';
   const body=text?`\n\n<b>Текст:</b>\n<blockquote>${esc(text).slice(0,1200)}</blockquote>`:'';
-  await owner(`📨 <b>НОВОЕ СООБЩЕНИЕ</b>\n${line()}\n\nЧат: <b>${esc(d.shortTitle||d.title||'')}</b>\nОт: <b>${esc(x.author_full||x.author||side)}</b>\nСторона: <code>${esc(side)}</code>\nMsg ID: <code>${esc(x.message_id||'')}</code>${media}${body}\n\nВремя: <code>${esc(x.time_text||fmtNow())}</code>`);
+  owner(`📨 <b>НОВОЕ СООБЩЕНИЕ</b>\n${line()}\n\nЧат: <b>${esc(d.shortTitle||d.title||'')}</b>\nОт: <b>${esc(x.author_full||x.author||side)}</b>\nСторона: <code>${esc(side)}</code>\nMsg ID: <code>${esc(x.message_id||'')}</code>${media}${body}\n\nВремя: <code>${esc(x.time_text||fmtNow())}</code>`);
 }
 // A chat stays unannounced until Telegram accepts the notification.
-async function notify(req,d){ if(!OWNER_ID||d.notified)return; const url=chatUrl(req,d); const sent=await owner(`💬 <b>НОВЫЙ ЧАТ</b>\n${line()}\n\n<b>${esc(d.shortTitle||d.title)}</b>\n\nBusiness: <b>${esc(d.owner?.short||d.owner?.name||'')}</b>\nChat ID: <code>${esc(d.chat_id||'')}</code>\n\n🔗 <b>Открыть чат:</b>\n${esc(url)}\n\n🕘 <code>${esc(fmtNow())}</code>`); if(!sent?.ok)return; d.notified=true; await upDialog(d) }
+const announcing=new Set();
+async function notify(req,d){ if(!OWNER_ID||d.notified||announcing.has(d.id))return; announcing.add(d.id); const url=chatUrl(req,d); send(OWNER_ID,`💬 <b>НОВЫЙ ЧАТ</b>\n${line()}\n\n<b>${esc(d.shortTitle||d.title)}</b>\n\nBusiness: <b>${esc(d.owner?.short||d.owner?.name||'')}</b>\nChat ID: <code>${esc(d.chat_id||'')}</code>\n\n🔗 <b>Открыть чат:</b>\n${esc(url)}\n\n🕘 <code>${esc(fmtNow())}</code>`)
+  .then(async sent=>{ if(sent?.ok)await q('update dialogs set notified=true where id=$1',[d.id]) })
+  .catch(e=>console.error('Chat notification failed:',e))
+  .finally(()=>announcing.delete(d.id)) }
 function chatUrl(req,d){return `${origin(req)}/c?s=${encodeURIComponent(d.short_id)}&key=${encodeURIComponent(VIEWER_KEY)}`}
 // The bot owner can fetch any media; everyone else only media from their own
 // connected Business account or their own direct chat with the bot.
 async function getMedia(id,requesterId){ const isOwner=Boolean(OWNER_ID)&&requesterId===OWNER_ID; const r=await q(`select m.*,d.short_title,d.title from messages m join dialogs d on d.id=m.dialog_id left join business_connections c on c.id=d.business_connection_id where m.message_id=$1 and m.media is not null and ($2::boolean or c.user_id=$3 or (d.business_connection_id is null and d.chat_id=$3)) order by m.saved_at desc limit 1`,[String(id),isOwner,requesterId]); const x=r.rows[0]; if(!x?.media?.file_id)return null; return{media:x.media,dialog_title:x.short_title||x.title||'',from:x.author_full||x.author||'',fromShort:x.author||'',text:x.text||'',date:x.date_ts} }
 async function handleGet(m){ const requesterId=String(m.from?.id||''); if(!requesterId||!isPrivate(m.chat))return; const id=String(m.text||'').trim().split(/\s+/)[1]; if(!id)return send(m.chat?.id,'Напиши так: <code>/get 63718</code>'); const data=await getMedia(id,requesterId); if(!data)return send(m.chat?.id,`⚠️ Медиа с ID <code>${esc(id)}</code> не найдено.`); const cap=`📎 <b>${esc(data.media.label||'Медиа')}</b>\n🧾 Media ID: <code>${esc(id)}</code>\n💬 Диалог: <b>${esc(data.dialog_title)}</b>\n👤 От: ${esc(data.fromShort||data.from)}\n🕘 ${esc(fmt(data.date))}${data.text?`\n\n💬 ${esc(data.text)}`:''}`; const result=await sendRecoveredMediaToTarget(m.chat?.id,data.media,cap); if(!result?.ok)return send(m.chat?.id,`⚠️ Не получилось отправить медиа ID <code>${esc(id)}</code>.\n\n<code>${esc(JSON.stringify(result||{}))}</code>`); return result }
 async function sendMedia(chatId,media,caption=''){ const common={chat_id:chatId,caption:caption.slice(0,1000),parse_mode:'HTML'}; if(!caption){delete common.caption; delete common.parse_mode} if(media.type==='photo')return tg('sendPhoto',{...common,photo:media.file_id}); if(media.type==='video')return tg('sendVideo',{...common,video:media.file_id}); if(media.type==='animation')return tg('sendAnimation',{...common,animation:media.file_id}); if(media.type==='audio')return tg('sendAudio',{...common,audio:media.file_id}); if(media.type==='voice')return tg('sendVoice',{...common,voice:media.file_id}); if(media.type==='sticker')return tg('sendSticker',{chat_id:chatId,sticker:media.file_id}); if(media.type==='video_note')return tg('sendVideoNote',{chat_id:chatId,video_note:media.file_id}); return tg('sendDocument',{...common,document:media.file_id}) }
-async function tgMultipart(method,formData){
+function tgMultipart(method,formData){ return withRetry(()=>postMultipart(method,formData)) }
+async function postMultipart(method,formData){
   let r,t;
   try{
     r=await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`,{method:'POST',body:formData});
@@ -341,11 +351,11 @@ async function cacheSelfDestructMediaIfNeeded(msg,stored){
       stored.raw_type='document';
       stored.plain='[💾 одноразовое медиа сохранено]';
     }else{
-      await owner(`⚠️ <b>Не удалось закэшировать одноразовое медиа</b>\n\nMedia ID: <code>${esc(stored.message_id||msg.message_id||'')}</code>\n<code>${esc(JSON.stringify(uploaded||{}))}</code>`);
+      owner(`⚠️ <b>Не удалось закэшировать одноразовое медиа</b>\n\nMedia ID: <code>${esc(stored.message_id||msg.message_id||'')}</code>\n<code>${esc(JSON.stringify(uploaded||{}))}</code>`);
     }
   }catch(e){
     console.error('cacheSelfDestructMediaIfNeeded error:',e);
-    await owner(`⚠️ <b>Ошибка кэша одноразового медиа</b>\n\n<code>${esc(String(e))}</code>`);
+    owner(`⚠️ <b>Ошибка кэша одноразового медиа</b>\n\n<code>${esc(String(e))}</code>`);
   }
   return stored;
 }
@@ -364,8 +374,8 @@ async function sendRecoveredMediaToTarget(target,media,caption){
   return result;
 }
 
-async function handleStart(m){ const text=`🛡 <b>FrodRobot Web Chat</b>\n\nЭто бот для сохранения и просмотра важных Telegram Business-сообщений в удобном формате.\n\nБот помогает не потерять сообщения, даже если они были изменены или удалены.\n\n${line()}\n\n🔹 <b>Что умеет бот:</b>\n\n💬 <b>Сохраняет переписки</b>\nСообщения отображаются в Web-чате как настоящая переписка.\n\n✏️ <b>Показывает изменения</b>\nЕсли сообщение изменили, бот показывает старый и новый вариант.\n\n🗑 <b>Показывает удалённые сообщения</b>\nЕсли сообщение было сохранено до удаления, его можно увидеть в Web-чате.\n\n🖼 <b>Работает с медиа</b>\nФото, видео, голосовые, кружочки, документы, GIF и стикеры.\n\n🔎 <b>Поиск по Media ID</b>\nЕсли файл не открывается в Web-чате, отправь команду:\n<code>/get MEDIA_ID</code>\n\n${line()}\n\n🔌 <b>Как подключить бота:</b>\n\n1. Открой профиль бота.\n2. Нажми <b>Start</b>.\n3. Открой <b>Telegram Business</b> в настройках Telegram.\n4. Перейди в <b>Чат-боты</b>.\n5. Добавь этого бота и выдай права.\n\n✅ <b>Бот активен и готов к работе.</b>`; await send(m.chat?.id,text) }
-async function onConn(c){ await saveConn(c); const u=c.user||{}; await owner(`${c.is_enabled?'✅ <b>Бот подключён</b>':'⛔ <b>Бот отключён</b>'}\n${line()}\n\n👤 <b>Аккаунт:</b> ${esc(uname(u))}\n🆔 <b>ID:</b> <code>${esc(u.id||'')}</code>\n\n🔗 <b>Business Connection ID:</b>\n<code>${esc(c.id||'')}</code>\n\n💬 <b>User Chat ID:</b> <code>${esc(c.user_chat_id||'')}</code>\n🕘 <b>${esc(c.date?fmt(c.date):fmtNow())}</b>`) }
+async function handleStart(m){ const text=`🛡 <b>FrodRobot Web Chat</b>\n\nЭто бот для сохранения и просмотра важных Telegram Business-сообщений в удобном формате.\n\nБот помогает не потерять сообщения, даже если они были изменены или удалены.\n\n${line()}\n\n🔹 <b>Что умеет бот:</b>\n\n💬 <b>Сохраняет переписки</b>\nСообщения отображаются в Web-чате как настоящая переписка.\n\n✏️ <b>Показывает изменения</b>\nЕсли сообщение изменили, бот показывает старый и новый вариант.\n\n🗑 <b>Показывает удалённые сообщения</b>\nЕсли сообщение было сохранено до удаления, его можно увидеть в Web-чате.\n\n🖼 <b>Работает с медиа</b>\nФото, видео, голосовые, кружочки, документы, GIF и стикеры.\n\n🔎 <b>Поиск по Media ID</b>\nЕсли файл не открывается в Web-чате, отправь команду:\n<code>/get MEDIA_ID</code>\n\n${line()}\n\n🔌 <b>Как подключить бота:</b>\n\n1. Открой профиль бота.\n2. Нажми <b>Start</b>.\n3. Открой <b>Telegram Business</b> в настройках Telegram.\n4. Перейди в <b>Чат-боты</b>.\n5. Добавь этого бота и выдай права.\n\n✅ <b>Бот активен и готов к работе.</b>`; notifyLater(m.chat?.id,text) }
+async function onConn(c){ await saveConn(c); const u=c.user||{}; owner(`${c.is_enabled?'✅ <b>Бот подключён</b>':'⛔ <b>Бот отключён</b>'}\n${line()}\n\n👤 <b>Аккаунт:</b> ${esc(uname(u))}\n🆔 <b>ID:</b> <code>${esc(u.id||'')}</code>\n\n🔗 <b>Business Connection ID:</b>\n<code>${esc(c.id||'')}</code>\n\n💬 <b>User Chat ID:</b> <code>${esc(c.user_chat_id||'')}</code>\n🕘 <b>${esc(c.date?fmt(c.date):fmtNow())}</b>`) }
 async function update(req,u){ if(u.business_connection)await onConn(u.business_connection); if(u.message){if(isStart(u.message))await handleStart(u.message); else if(isGet(u.message))await handleGet(u.message); else await onMessage(req,u.message)} if(u.edited_message)await onEdit(req,u.edited_message); if(u.business_message){if(isStart(u.business_message))await handleStart(u.business_message); else await onMessage(req,u.business_message)} if(u.edited_business_message)await onEdit(req,u.edited_business_message); if(u.deleted_business_messages)await onDelete(req,u.deleted_business_messages) }
 function isStart(m){return m.text&&(m.text==='/start'||m.text.startsWith('/start '))} function isGet(m){return m.text&&/^\/get(?:@\w+)?\s+\S+/i.test(m.text.trim())}
 async function dialogFromBody(body={}){
@@ -579,7 +589,7 @@ async function runAutoBackup(){
   if(state&&now()-Number(state.value||0)<24*60*60*1000)return;
   const data=await backupData(),stamp=new Date().toISOString().replace(/[:.]/g,'-');
   const buffer=gzipSync(Buffer.from(JSON.stringify(data)));
-  if(buffer.length>45*1024*1024){await owner('⚠️ Автоматический backup превышает 45 МБ. Скачайте его на сайте вручную.');return}
+  if(buffer.length>45*1024*1024){owner('⚠️ Автоматический backup превышает 45 МБ. Скачайте его на сайте вручную.');return}
   const result=await telegramFile(BOT_TOKEN,'sendDocument',{chat_id:OWNER_ID,caption:`FrodRobot backup · ${data.dialogs.length} чатов · ${data.messages.length} сообщений`},{field:'document',buffer,fileName:`frodrobot-${stamp}.json.gz`,mimeType:'application/gzip'});
   if(!result?.ok)throw new Error(telegramError(result));
   await q(`insert into app_state(key,value,updated_at) values('last_auto_backup',$1,$2) on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at`,[String(now()),now()]);
@@ -620,6 +630,7 @@ function blocked(){return '<body style="font-family:system-ui;background:#101820
 // middleware so a failed request cannot terminate the process.
 const safe=handler=>async(req,res,next)=>{try{await handler(req,res,next)}catch(e){next(e)}};
 app.use('/assets',express.static(fileURLToPath(new URL('./public',import.meta.url)),{immutable:true,maxAge:'365d',index:false}));
+app.get('/health',(req,res)=>res.set('Cache-Control','no-store').send('ok'));
 app.get('/',(req,res)=> okKey(req)?html(res,appPage(req)):html(res,info(req)) );
 app.get('/chat',(req,res)=> okKey(req)?html(res,appPage(req)):html(res,blocked(),403));
 app.get('/c',(req,res)=> okKey(req)?html(res,appPage(req)):html(res,blocked(),403));
@@ -648,10 +659,13 @@ function shouldRetry(e){
 let lastRetryWarning=0;
 async function warnWebhookError(e,retry){
   if(retry){if(now()-lastRetryWarning<10*60*1000)return;lastRetryWarning=now()}
-  await owner('⚠️ <b>Ошибка Render/Neon Bot</b>\n\n<code>'+esc(String(e))+'</code>\n\n'+(retry?'Telegram пришлёт сообщение повторно.':'Сообщение не обработано, повтора не будет.'));
+  owner('⚠️ <b>Ошибка Render/Neon Bot</b>\n\n<code>'+esc(String(e))+'</code>\n\n'+(retry?'Telegram пришлёт сообщение повторно.':'Сообщение не обработано, повтора не будет.'));
 }
 app.post('/webhook',async(req,res)=>{ if(SECRET_TOKEN && req.headers['x-telegram-bot-api-secret-token']!==SECRET_TOKEN) return res.status(403).send('Forbidden'); try{await update(req,req.body); return json(res,{ok:true})}catch(e){console.error(e); const retry=shouldRetry(e); await warnWebhookError(e,retry); return retry?json(res,{ok:false},500):json(res,{ok:true,error:String(e)})} });
 app.use((err,req,res,next)=>{if(err instanceof multer.MulterError)return json(res,{ok:false,error:err.code==='LIMIT_FILE_SIZE'?'Файл больше 20 МБ':err.message},400);console.error(err);if(res.headersSent)return next(err);return json(res,{ok:false,error:'Ошибка сервера'},500)});
 app.listen(PORT,()=>console.log('FrodRobot running on port '+PORT));
+keepAwake();
+// A deploy stops the old server: let queued notifications go out first.
+process.once('SIGTERM',async()=>{await drain(25000);process.exit(0)});
 setTimeout(()=>runAutoBackup().catch(e=>console.error('auto backup',e)),15000);
 setInterval(()=>runAutoBackup().catch(e=>console.error('auto backup',e)),60*60*1000).unref();
